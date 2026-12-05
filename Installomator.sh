@@ -335,6 +335,8 @@ MDMProfileName=""
 
 # Datadog logging used
 datadogAPI=""
+DATADOG_LOGFORMAT='${log_priority} : $mdmURL : Installomator-${label} : ${VERSIONDATE//-/} : $SESSION : ${logmessage}'
+DATADOG_REPEAT_LOGFORMAT='${log_priority} : $mdmURL : $APPLICATION : $VERSION : $SESSION : Last Log repeated ${logrepeat} times'
 # Simply add your own API key for this in order to have logs sent to Datadog
 # See more here: https://www.datadoghq.com/product/log-management/
 
@@ -353,7 +355,7 @@ if [[ $(/usr/bin/arch) == "arm64" ]]; then
     fi
 fi
 VERSION="10.10"
-VERSIONDATE="2026-12-04"
+VERSIONDATE="2026-12-05"
 
 # MARK: Functions
 
@@ -460,7 +462,8 @@ printlog(){
         echo "$timestamp" : "${log_priority}${space_char} : $label : Last Log repeated ${logrepeat} times" | tee -a $log_location
 
         if [[ ! -z $datadogAPI ]]; then
-            curl -s -X POST https://http-intake.logs.datadoghq.com/v1/input -H "Content-Type: text/plain" -H "DD-API-KEY: $datadogAPI" -d "${log_priority} : $mdmURL : $APPLICATION : $VERSION : $SESSION : Last Log repeated ${logrepeat} times" > /dev/null
+            datadogLogEntry=$(eval "echo $DATADOG_REPEAT_LOGFORMAT")
+            curl -s -X POST https://http-intake.logs.datadoghq.com/v1/input -H "Content-Type: text/plain" -H "DD-API-KEY: $datadogAPI" -d "${datadogLogEntry}" > /dev/null
         fi
         logrepeat=0
     fi
@@ -469,7 +472,8 @@ printlog(){
     # then post to Datadog's HTTPs endpoint.
     if [[ -n $datadogAPI && ${levels[$log_priority]} -ge ${levels[$datadogLoggingLevel]} ]]; then
         while IFS= read -r logmessage; do
-            curl -s -X POST https://http-intake.logs.datadoghq.com/v1/input -H "Content-Type: text/plain" -H "DD-API-KEY: $datadogAPI" -d "${log_priority} : $mdmURL : Installomator-${label} : ${VERSIONDATE//-/} : $SESSION : ${logmessage}" > /dev/null
+            datadogLogEntry=$(eval "echo $DATADOG_LOGFORMAT")
+            curl -s -X POST https://http-intake.logs.datadoghq.com/v1/input -H "Content-Type: text/plain" -H "DD-API-KEY: $datadogAPI" -d "${datadogLogEntry}" > /dev/null
         done <<< "$log_message"
     fi
 
@@ -4950,13 +4954,18 @@ duodesktop)
 dymoconnectdesktop)
     name="DYMO Connect"
     type="pkg"
-    appNewVersion=$(curl -s https://formulae.brew.sh/cask/dymo-connect | grep -o 'Current version:.*[0-9]\+\.[0-9]\+\.[0-9]\+\.[0-9]\+' | grep -o '[0-9]\+\.[0-9]\+\.[0-9]\+\.[0-9]\+' | head -1)
+    dymoCurlOptions=(--http1.1 --compressed -A "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8" -H "Accept-Language: en-US,en;q=0.9" -H "Cache-Control: no-cache" -H "Upgrade-Insecure-Requests: 1")
+    dymoData=$(curl -fsL "${dymoCurlOptions[@]}" "https://www.dymo.com/support?cfid=online-support") || cleanupAndExit 14 "Could not retrieve DYMO Connect release information." ERROR
     if [[ $(arch) == "arm64" ]]; then
-        archiveName="DCDMac${appNewVersion}-Arm64.pkg"
+        dymoArchitecture="Arm64"
     elif [[ $(arch) == "i386" ]]; then
-        archiveName="DCDMac${appNewVersion}-X64.pkg"
+        dymoArchitecture="X64"
+    else
+        cleanupAndExit 95 "Unsupported architecture for DYMO Connect." ERROR
     fi
-    downloadURL="https://dymoreleasecontent.blob.core.windows.net/dymo-release/DCDMAC/${archiveName}"
+    downloadURL=$(printf '%s\n' "$dymoData" | grep -Eo "https://dymoreleasecontent\\.blob\\.core\\.windows\\.net/dymo-release/DCDMAC/DCDMac[0-9]+(\\.[0-9]+)+-${dymoArchitecture}\\.pkg" | head -1)
+    appNewVersion=$(printf '%s\n' "$downloadURL" | sed -E "s#.*/DCDMac([0-9]+(\\.[0-9]+)+)-${dymoArchitecture}\\.pkg#\\1#")
+    [[ -n "$downloadURL" && "$appNewVersion" =~ ^[0-9]+(\.[0-9]+)+$ ]] || cleanupAndExit 14 "Could not determine the DYMO Connect download." ERROR
     expectedTeamID="N3S6676K3E"
     ;;
 dynalist)
@@ -9007,13 +9016,11 @@ microsoftonedrive-rollingoutdeferred)
     #updateToolArguments=( --install --apps ONDR18 )
     ;;
 microsoftonedrive)
-    # This version match the Last Released Production version setting of OneDrive update channel. It’s default if no update channel setting for OneDrive updates has been specified. Enterprise (Deferred) is also supported with label “microsoftonedrive-deferred”.
-    # https://support.microsoft.com/en-us/office/onedrive-release-notes-845dcf18-f921-435e-bf28-4e24b95e5fc0#OSVersion=Mac
     name="OneDrive"
     type="pkg"
-    MAUSource="https://oneclient.sfx.ms/Mac/Prod/b9de6823d5a66c7cc845b2dbf90f4935c002aeaf.xml"
-    downloadURL=$(curl -fsL $MAUSource | xmllint --xpath '//array/dict[1]/key[text()="UniversalPkgBinaryURL"]/following-sibling::string[1]/text()' - 2>/dev/null)
-    appNewVersion=$(curl -fsL $MAUSource | xmllint --xpath '//array/dict[1]/key[text()="CFBundleShortVersionString"]/following-sibling::string[1]/text()' - 2>/dev/null)
+    onedriveFeedData=$(curl -fsL "https://g.live.com/0USSDMC_W5T/MacODSUProduction")
+    downloadURL=$(xmllint --xpath 'string(//array/dict[1]/key[text()="UniversalPkgBinaryURL"]/following-sibling::string[1])' - <<< "$onedriveFeedData" 2>/dev/null)
+    appNewVersion=$(xmllint --xpath 'string(//array/dict[1]/key[text()="CFBundleShortVersionString"]/following-sibling::string[1])' - <<< "$onedriveFeedData" 2>/dev/null)
     expectedTeamID="UBF8T346G9"
     ;;
 microsoftonedrivereset)
@@ -10182,15 +10189,16 @@ openvpnconnect)
     ;;
 openvpnconnectv3)
     name="OpenVPN Connect"
-    type="pkgInDmg"
+    type="pkg"
     if [[ $(arch) == "arm64" ]]; then
-        pkgName="OpenVPN_Connect_[0-9_()]*_arm64_Installer_signed.pkg"
+        openvpnArch="arm64"
     elif [[ $(arch) == "i386" ]]; then
-        pkgName="OpenVPN_Connect_[0-9_()]*_x86_64_Installer_signed.pkg"
+        openvpnArch="x86_64"
     fi
-    downloadURL="https://openvpn.net/downloads/openvpn-connect-v3-macos.dmg"
-    appNewVersion=$(curl -sI "${downloadURL}" | awk -F'openvpn-connect-|_' '/^[Ll]ocation:/{print $2}' | cut -d'.' -f1-3)
-    curlOptions=( -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.1 Safari/605.1.15" )
+    downloadURL=$(curl -fsIL -o /dev/null -w '%{url_effective}' "https://openvpn.net/downloads/openvpn-connect-v3-macos-${openvpnArch}.pkg")
+    appNewVersion=$(printf '%s\n' "$downloadURL" | sed -nE "s|.*/OpenVPN_Connect_[0-9]+_[0-9]+_[0-9]+[(]([0-9]+)[)]_${openvpnArch}_Installer_signed[.]pkg$|\\1|p")
+    versionKey="CFBundleVersion"
+    appName="Applications/OpenVPN Connect/OpenVPN Connect.app"
     expectedTeamID="ACV7L3WCD8"
     ;;
 openworkenterprise)
@@ -14382,14 +14390,14 @@ zulujdk11)
     name="Zulu JDK 11"
     type="pkgInDmg"
     packageID="com.azulsystems.zulu.11"
-    if [[ $(arch) == i386 ]]; then
-        downloadURL=https://cdn.azul.com/zulu/bin/$(curl -fs "https://cdn.azul.com/zulu/bin/" | grep -Eio '">zulu11.*ca-jdk11.*x64.dmg(.*)' | cut -c3- | sed 's/<\/a>//' | sed -E 's/([0-9.]*)M//' | awk '{print $2 $1}' | sort | cut -c11- | tail -1)
-    elif [[ $(arch) == arm64 ]]; then
-        downloadURL=https://cdn.azul.com/zulu/bin/$(curl -fs "https://cdn.azul.com/zulu/bin/" | grep -Eio '">zulu11.*ca-jdk11.*aarch64.dmg(.*)' | cut -c3- | sed 's/<\/a>//' | sed -E 's/([0-9.]*)M//' | awk '{print $2 $1}' | sort | cut -c11- | tail -1)
+    if [[ $(arch) == "arm64" ]]; then
+        downloadURL=$(curl -fsL "https://api.azul.com/metadata/v1/zulu/packages/?java_version=11&os=macos&arch=arm&archive_type=dmg&java_package_type=jdk&javafx_bundled=false&release_status=ga&availability_type=CA&page_size=1" | plutil -extract 0.download_url raw -)
+    else
+        downloadURL=$(curl -fsL "https://api.azul.com/metadata/v1/zulu/packages/?java_version=11&os=macos&arch=x86&archive_type=dmg&java_package_type=jdk&javafx_bundled=false&release_status=ga&availability_type=CA&page_size=1" | plutil -extract 0.download_url raw -)
     fi
+    appNewVersion=$(echo "$downloadURL" | sed -E 's|.*/zulu([0-9]+\.[0-9]+)\.([0-9]+)-ca-jdk11.*|\1+\2|')
     expectedTeamID="TDTHCUPYFR"
-    appCustomVersion(){ java -version 2>&1 | grep Runtime | awk '{print $4}' | sed -e "s/.*Zulu//" | cut -d '-' -f 1 | sed -e "s/+/\./" }
-    appNewVersion=$(echo "$downloadURL" | cut -d "-" -f 1 | sed -e "s/.*zulu//") # Cannot be compared to anything
+    blockingProcesses=( NONE )
     ;;
 zulujdk13)
     name="Zulu JDK 13"
